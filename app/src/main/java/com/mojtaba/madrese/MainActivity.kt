@@ -129,6 +129,14 @@ class MainActivity : FragmentActivity() {
             }
         }
 
+        /** همیشه true — برای تشخیص قطعی اپ بومی از سمت وب */
+        @JavascriptInterface
+        fun isNativeApp(): Boolean = true
+
+        /** نسخه پل بومی — برای سازگاری بعدی */
+        @JavascriptInterface
+        fun bridgeVersion(): Int = 2
+
         /**
          * بعد از ورود موفق با رمز سامانه — ذخیره برای ورود بعدی با اثرانگشت
          */
@@ -363,6 +371,25 @@ class MainActivity : FragmentActivity() {
 
         webView.webViewClient = object : WebViewClient() {
             private var fellBack = false
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                // اعلام آماده‌بودن پل بومی به صفحه وب (بعد از لود کامل)
+                try {
+                    val script = """
+                        (function(){
+                          try{
+                            window.__NIKAN_NATIVE_READY = true;
+                            if(typeof refreshBiometricLoginButton === 'function'){
+                              refreshBiometricLoginButton();
+                            }
+                          }catch(e){}
+                        })();
+                    """.trimIndent()
+                    view?.evaluateJavascript(script, null)
+                } catch (_: Exception) {
+                }
+            }
 
             override fun shouldOverrideUrlLoading(
                 view: WebView?,
