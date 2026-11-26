@@ -2,9 +2,9 @@ package com.mojtaba.madrese
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.Activity
 import android.app.AlertDialog
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -13,7 +13,6 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
 import android.util.Base64
-import android.view.View
 import android.webkit.JavascriptInterface
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
@@ -26,22 +25,31 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.EditText
 import android.widget.Toast
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.Executor
 
 /**
  * سامانه نیکان — WebView
  * لود از سرور زنده + fallback به asset
  * ذخیره پشتیبان: NikanAndroid.saveFile → Downloads
+ * ورود بیومتریک (مثل موبایل‌بانک): NikanAndroid.hasBiometricLogin / saveLogin / requestBiometricLogin
+ *
+ * سازگاری: اپ قدیمی بدون این متدها همچنان فقط با منطق وب سرور کار می‌کند.
+ * applicationId و امضای انتشار تغییر نمی‌کند.
  */
-class MainActivity : Activity() {
+class MainActivity : FragmentActivity() {
 
     private lateinit var webView: WebView
     private var fileCallback: ValueCallback<Array<Uri>>? = null
     private val FILE_REQ = 1001
     private val PERM_REQ = 1002
 
-    // آدرس سایت (سرور بالا) — flavor مادر و مدرسه جدا
     private val isMotherApp: Boolean
         get() = packageName.contains("mother")
 
@@ -56,6 +64,14 @@ class MainActivity : Activity() {
             "file:///android_asset/mother-2.html"
         else
             "file:///android_asset/school-app-33.html"
+
+    private val bioPrefs by lazy {
+        getSharedPreferences("nikan_bio_vault_v1", Context.MODE_PRIVATE)
+    }
+
+    private val bioExecutor: Executor by lazy {
+        ContextCompat.getMainExecutor(this)
+    }
 
     inner class NikanBridge {
         @JavascriptInterface
@@ -86,6 +102,96 @@ class MainActivity : Activity() {
                     Toast.makeText(this@MainActivity, "خطا در ذخیره فایل", Toast.LENGTH_SHORT).show()
                 }
                 false
+            }
+        }
+
+        /**
+         * آیا دستگاه اثرانگشت/قفل صفحه دارد و اطلاعات ورود ذخیره شده؟
+         * سرور فقط اگر این true باشد requestBiometricLogin را صدا می‌زند.
+         * اپ قدیمی این متد را ندارد → سرور به مسیر وب می‌رود.
+         */
+        @JavascriptInterface
+        fun hasBiometricLogin(): Boolean {
+            return try {
+                canUseDeviceUnlock() && hasSavedLogin()
+            } catch (e: Exception) {
+                false
+            }
+        }
+
+        /** فقط سخت‌افزار/قفل صفحه (بدون نیاز به ذخیره قبلی) */
+        @JavascriptInterface
+        fun canUseBiometric(): Boolean {
+            return try {
+                canUseDeviceUnlock()
+            } catch (e: Exception) {
+                false
+            }
+        }
+
+        /**
+         * بعد از ورود موفق با رمز سامانه — ذخیره برای ورود بعدی با اثرانگشت
+         */
+        @JavascriptInterface
+        fun saveLogin(code: String?, user: String?, pass: String?, role: String?): Boolean {
+            if (user.isNullOrBlank() || pass.isNullOrBlank()) return false
+            return try {
+                bioPrefs.edit()
+                    .putString("code", code ?: "")
+                    .putString("user", user)
+                    .putString("pass", pass)
+                    .putString("role", role ?: "")
+                    .putLong("at", System.currentTimeMillis())
+                    .apply()
+                true
+            } catch (e: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun clearLogin(): Boolean {
+            return try {
+                bioPrefs.edit().clear().apply()
+                true
+            } catch (e: Exception) {
+                false
+            }
+        }
+
+        /**
+         * نمایش دیالوگ اثرانگشت / رمز یا الگوی قفل گوشی (مثل موبایل‌بانک)
+         * در صورت موفقیت window.__bioLogin({code,user,pass,role}) صدا زده می‌شود.
+         */
+        @JavascriptInterface
+        fun requestBiometricLogin() {
+            runOnUiThread {
+                try {
+                    if (!hasSavedLogin()) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "یک‌بار با رمز سامانه وارد شوید",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        return@runOnUiThread
+                    }
+                    if (!canUseDeviceUnlock()) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "اثرانگشت یا قفل صفحه روی این دستگاه فعال نیست",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        return@runOnUiThread
+                    }
+                    showBiometricPrompt()
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                    Toast.makeText(
+                        this@MainActivity,
+                        "خطا در اثرانگشت",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
             }
         }
 
@@ -136,18 +242,94 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun hasSavedLogin(): Boolean {
+        val u = bioPrefs.getString("user", null)
+        val p = bioPrefs.getString("pass", null)
+        return !u.isNullOrBlank() && !p.isNullOrBlank()
+    }
+
+    private fun canUseDeviceUnlock(): Boolean {
+        val bm = BiometricManager.from(this)
+        val authenticators =
+            BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        return when (bm.canAuthenticate(authenticators)) {
+            BiometricManager.BIOMETRIC_SUCCESS -> true
+            else -> false
+        }
+    }
+
+    private fun showBiometricPrompt() {
+        val authenticators =
+            BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+
+        val promptInfo = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("ورود به سامانه نیکان")
+            .setSubtitle("اثر انگشت یا رمز / الگوی قفل گوشی")
+            .setAllowedAuthenticators(authenticators)
+            .build()
+
+        val prompt = BiometricPrompt(
+            this,
+            bioExecutor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    super.onAuthenticationSucceeded(result)
+                    deliverBioLoginToWeb()
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    super.onAuthenticationError(errorCode, errString)
+                    if (errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
+                        errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
+                        errorCode == BiometricPrompt.ERROR_CANCELED
+                    ) {
+                        return
+                    }
+                    Toast.makeText(
+                        this@MainActivity,
+                        errString.toString().ifBlank { "تأیید انجام نشد" },
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+
+                override fun onAuthenticationFailed() {
+                    super.onAuthenticationFailed()
+                    // انگشت اشتباه — سیستم خودش چندباره تلاش می‌گیرد؛ پیام اضافه لازم نیست
+                }
+            }
+        )
+        prompt.authenticate(promptInfo)
+    }
+
+    private fun deliverBioLoginToWeb() {
+        try {
+            val payload = JSONObject()
+            payload.put("code", bioPrefs.getString("code", "") ?: "")
+            payload.put("user", bioPrefs.getString("user", "") ?: "")
+            payload.put("pass", bioPrefs.getString("pass", "") ?: "")
+            payload.put("role", bioPrefs.getString("role", "") ?: "")
+            payload.put("ok", true)
+            // JSON امن برای تزریق در JS
+            val json = JSONObject.quote(payload.toString())
+            val script =
+                "(function(){try{var p=JSON.parse($json);if(typeof window.__bioLogin==='function'){window.__bioLogin(p);}else if(typeof applyBioPayloadAndLogin==='function'){applyBioPayloadAndLogin(p);}}catch(e){console&&console.warn&&console.warn('bioLogin',e);}})();"
+            if (this::webView.isInitialized) {
+                webView.evaluateJavascript(script, null)
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+            Toast.makeText(this, "خطا در تکمیل ورود", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         webView = WebView(this)
         setContentView(webView)
-        askRuntimePermissions()
-
-        try {
-            webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
-        } catch (_: Exception) {
-        }
 
         val st = webView.settings
         st.javaScriptEnabled = true
@@ -155,8 +337,12 @@ class MainActivity : Activity() {
         st.databaseEnabled = true
         st.allowFileAccess = true
         st.allowContentAccess = true
-        st.loadWithOverviewMode = true
+        st.javaScriptCanOpenWindowsAutomatically = true
+        st.setSupportMultipleWindows(false)
+        st.builtInZoomControls = false
+        st.displayZoomControls = false
         st.useWideViewPort = true
+        st.loadWithOverviewMode = true
         st.cacheMode = WebSettings.LOAD_DEFAULT
         st.mediaPlaybackRequiresUserGesture = true
         try {
@@ -257,63 +443,32 @@ class MainActivity : Activity() {
                         }
                     }
                     else -> {
-                        val openDoc = if (Build.VERSION.SDK_INT >= 19) {
-                            Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                                addCategory(Intent.CATEGORY_OPENABLE)
-                                type = "*/*"
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple)
-                            }
-                        } else {
-                            Intent(Intent.ACTION_GET_CONTENT).apply {
-                                addCategory(Intent.CATEGORY_OPENABLE)
-                                type = "*/*"
-                                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple)
-                            }
+                        Intent(Intent.ACTION_GET_CONTENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "*/*"
+                            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple)
                         }
-                        val mimes = accepts.filter {
-                            it.contains("/") && it != "*/*" && !it.startsWith(".")
-                        }
-                        if (mimes.isNotEmpty() && mimes.size == accepts.size) {
-                            openDoc.putExtra(Intent.EXTRA_MIME_TYPES, mimes.toTypedArray())
-                        }
-                        Intent.createChooser(
-                            openDoc,
-                            if (imageOnly) "انتخاب عکس" else "انتخاب فایل"
-                        )
                     }
                 }
-
                 return try {
                     startActivityForResult(intent, FILE_REQ)
                     true
                 } catch (e: Exception) {
-                    try {
-                        val fallback = Intent(Intent.ACTION_GET_CONTENT).apply {
-                            addCategory(Intent.CATEGORY_OPENABLE)
-                            type = "*/*"
-                        }
-                        startActivityForResult(
-                            Intent.createChooser(fallback, "انتخاب فایل"),
-                            FILE_REQ
-                        )
-                        true
-                    } catch (e2: Exception) {
-                        fileCallback = null
-                        false
-                    }
+                    fileCallback = null
+                    false
                 }
             }
 
             override fun onJsAlert(
                 view: WebView?,
                 url: String?,
-                msg: String?,
-                r: JsResult
+                message: String?,
+                result: JsResult?
             ): Boolean {
-                AlertDialog.Builder(this@MainActivity).setMessage(msg)
-                    .setPositiveButton("باشه") { _, _ -> r.confirm() }
-                    .setOnCancelListener { r.cancel() }
+                AlertDialog.Builder(this@MainActivity)
+                    .setMessage(message ?: "")
+                    .setPositiveButton(android.R.string.ok) { _, _ -> result?.confirm() }
+                    .setOnCancelListener { result?.cancel() }
                     .show()
                 return true
             }
@@ -321,12 +476,14 @@ class MainActivity : Activity() {
             override fun onJsConfirm(
                 view: WebView?,
                 url: String?,
-                msg: String?,
-                r: JsResult
+                message: String?,
+                result: JsResult?
             ): Boolean {
-                AlertDialog.Builder(this@MainActivity).setMessage(msg)
-                    .setPositiveButton("باشه") { _, _ -> r.confirm() }
-                    .setNegativeButton("لغو") { _, _ -> r.cancel() }
+                AlertDialog.Builder(this@MainActivity)
+                    .setMessage(message ?: "")
+                    .setPositiveButton(android.R.string.ok) { _, _ -> result?.confirm() }
+                    .setNegativeButton(android.R.string.cancel) { _, _ -> result?.cancel() }
+                    .setOnCancelListener { result?.cancel() }
                     .show()
                 return true
             }
@@ -334,49 +491,43 @@ class MainActivity : Activity() {
             override fun onJsPrompt(
                 view: WebView?,
                 url: String?,
-                msg: String?,
-                def: String?,
-                r: JsPromptResult
+                message: String?,
+                defaultValue: String?,
+                result: JsPromptResult?
             ): Boolean {
-                val input = EditText(this@MainActivity)
-                input.setText(def ?: "")
-                AlertDialog.Builder(this@MainActivity).setMessage(msg).setView(input)
-                    .setPositiveButton("باشه") { _, _ -> r.confirm(input.text.toString()) }
-                    .setNegativeButton("لغو") { _, _ -> r.cancel() }
+                val input = EditText(this@MainActivity).apply {
+                    setText(defaultValue ?: "")
+                }
+                AlertDialog.Builder(this@MainActivity)
+                    .setMessage(message ?: "")
+                    .setView(input)
+                    .setPositiveButton(android.R.string.ok) { _, _ ->
+                        result?.confirm(input.text?.toString() ?: "")
+                    }
+                    .setNegativeButton(android.R.string.cancel) { _, _ -> result?.cancel() }
+                    .setOnCancelListener { result?.cancel() }
                     .show()
                 return true
             }
         }
 
-        // از سایت سرور لود کن؛ اگر قطع بود onReceivedError به asset می‌رود
-        try {
-            webView.settings.cacheMode = WebSettings.LOAD_NO_CACHE
-            // کش قدیمی WebView را خالی کن تا مادر/مدرسه نسخهٔ سرور را ببینند
-            webView.clearCache(true)
-        } catch (_: Exception) {
-        }
+        askRuntimePermissions()
         webView.loadUrl(SERVER_URL)
     }
 
     private fun askRuntimePermissions() {
-        val need = ArrayList<String>()
+        if (Build.VERSION.SDK_INT < 23) return
+        val need = mutableListOf<String>()
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            need.add(Manifest.permission.CAMERA)
+        }
         if (Build.VERSION.SDK_INT >= 33) {
-            if (checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES)
-                != PackageManager.PERMISSION_GRANTED
-            ) {
+            if (checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) != PackageManager.PERMISSION_GRANTED) {
                 need.add(Manifest.permission.READ_MEDIA_IMAGES)
             }
-        } else {
-            if (checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE)
-                != PackageManager.PERMISSION_GRANTED
-            ) {
+        } else if (Build.VERSION.SDK_INT <= 32) {
+            if (checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
                 need.add(Manifest.permission.READ_EXTERNAL_STORAGE)
-            }
-            if (Build.VERSION.SDK_INT < 29 &&
-                checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                != PackageManager.PERMISSION_GRANTED
-            ) {
-                need.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
             }
         }
         if (need.isNotEmpty()) {
